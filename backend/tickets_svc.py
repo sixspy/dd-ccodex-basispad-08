@@ -1,15 +1,30 @@
 """委托单。"""
 from __future__ import annotations
 
+import os
 import time
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
-from models import ORDER_TYPES, SIDES, TICKET_STATUSES
-from policies import assert_writable_role, notional, round_px, round_qty
+from locks import acquire_lock, release_lock
+from models import (
+    ORDER_TYPES,
+    REASON_NOTIONAL_EXCEEDED,
+    SIDES,
+    TICKET_LIMIT_MUTEX,
+)
+from policies import (
+    assert_writable_role,
+    evaluate_order_notional,
+    raise_mutex_busy,
+    round_px,
+    round_qty,
+    write_limit_check,
+)
 
 router = APIRouter(prefix="/api/tickets", tags=["tickets"])
 
@@ -58,6 +73,9 @@ def create_ticket(body: TicketBody, user=Depends(require_roles("admin", "trader"
         raise HTTPException(400, "side 非法")
     if body.order_type not in ORDER_TYPES:
         raise HTTPException(400, "order_type 非法")
+    # 持有标识按请求唯一：同账号并发双请求不得因同名而重入互斥键
+    holder = f"{user['username']}:{uuid.uuid4().hex[:12]}"
+    actor = user["username"]
     with connect() as conn:
         sleeve = conn.execute("SELECT * FROM sleeves WHERE id=?", (body.sleeve_id,)).fetchone()
         if not sleeve:
@@ -81,38 +99,81 @@ def create_ticket(body: TicketBody, user=Depends(require_roles("admin", "trader"
             "SELECT mark FROM mark_prices WHERE instrument_id=?", (body.instrument_id,)
         ).fetchone()
         ref = price if price is not None else (mark["mark"] if mark else 0)
-        lim = conn.execute(
-            "SELECT * FROM risk_limits WHERE sleeve_id=? AND (instrument_id IS NULL OR instrument_id=?)",
-            (body.sleeve_id, body.instrument_id),
-        ).fetchone()
-        if lim and notional(ref, qty) > lim["max_order_notional"]:
-            raise HTTPException(409, "超过单笔名义限额")
         if conn.execute("SELECT 1 FROM tickets WHERE code=?", (body.code,)).fetchone():
             raise HTTPException(409, "code 已存在")
-        now = time.time()
-        cur = conn.execute(
-            "INSERT INTO tickets(code,sleeve_id,instrument_id,side,order_type,price,qty,filled_qty,"
-            "status,leverage,created_by,created_at,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                body.code,
-                body.sleeve_id,
-                body.instrument_id,
-                body.side,
-                body.order_type,
-                price,
-                qty,
-                0,
-                "open",
-                body.leverage,
-                user["username"],
-                now,
-                body.note,
-            ),
-        )
-        tid = cur.lastrowid
-        audit(conn, user["username"], "create", "ticket", tid, body.code)
-        conn.commit()
-        return row_to_dict(conn.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone())
+
+        # 双会话互斥键「委托限额互斥」：胜方继续，败方只留争用痕迹（lock_busy），正式册零增
+        try:
+            acquire_lock(conn, TICKET_LIMIT_MUTEX, holder, "basispad-08 委托限额互斥", ttl_sec=30)
+        except HTTPException as lock_err:
+            busy = raise_mutex_busy(
+                conn,
+                ticket_code=body.code, sleeve_id=body.sleeve_id, instrument_id=body.instrument_id,
+                ref_price=ref, qty=qty, holder=holder,
+            )
+            conn.commit()  # 争用痕迹须落库
+            raise busy from lock_err
+
+        try:
+            # 测试期持锁驻留：仅 BASISPAD_TEST 且显式给定毫秒数时生效，
+            # 用于撑开互斥窗口让并发请求真实撞锁；生产环境默认 0，无额外延迟。
+            dwell = float(os.environ.get("BASISPAD_MUTEX_DWELL_MS", "0") or 0) / 1000.0
+            if dwell > 0 and os.environ.get("BASISPAD_TEST"):
+                time.sleep(dwell)
+            # 创建委托时联查限额；超 max_order_notional 整笔拒写（甲路径，正式册零增）
+            try:
+                _limit, order_notional = evaluate_order_notional(
+                    conn,
+                    ticket_code=body.code, sleeve_id=body.sleeve_id,
+                    instrument_id=body.instrument_id, ref_price=ref, qty=qty, holder=holder,
+                )
+            except HTTPException as rej:
+                # 拒单原因码进审计；影子册已在 evaluate 内留痕，正式 tickets 册零增
+                payload = rej.detail if isinstance(rej.detail, dict) else {}
+                reason_code = payload.get("reason_code", REASON_NOTIONAL_EXCEEDED)
+                audit(
+                    conn, actor, "reject", "ticket", body.code,
+                    f"{reason_code} notional={payload.get('detail_data', {}).get('notional')} "
+                    f"cap={payload.get('detail_data', {}).get('max_order_notional')}",
+                )
+                conn.commit()
+                raise
+
+            now = time.time()
+            cur = conn.execute(
+                "INSERT INTO tickets(code,sleeve_id,instrument_id,side,order_type,price,qty,filled_qty,"
+                "status,leverage,created_by,created_at,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    body.code,
+                    body.sleeve_id,
+                    body.instrument_id,
+                    body.side,
+                    body.order_type,
+                    price,
+                    qty,
+                    0,
+                    "open",
+                    body.leverage,
+                    actor,
+                    now,
+                    body.note,
+                ),
+            )
+            tid = cur.lastrowid
+            # 影子通过痕迹标记 official_written=1，与正式册分册联查对账
+            write_limit_check(
+                conn,
+                ticket_code=body.code, sleeve_id=body.sleeve_id, instrument_id=body.instrument_id,
+                ref_price=ref, qty=qty, order_notional=order_notional,
+                max_order_notional=_limit["max_order_notional"], result="passed",
+                official_written=1, holder=holder,
+            )
+            audit(conn, actor, "create", "ticket", tid, body.code)
+            conn.commit()
+            return row_to_dict(conn.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone())
+        finally:
+            release_lock(conn, TICKET_LIMIT_MUTEX, holder)
+            conn.commit()
 
 
 @router.post("/{tid}/cancel")

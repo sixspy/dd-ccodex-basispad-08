@@ -1,9 +1,9 @@
-name: basispad
+name: basispad-08
 services:
   app:
     build: .
     ports:
-      - "11740:8000"
+      - "12018:8000"
     volumes:
       - ./data:/app/data
     healthcheck:

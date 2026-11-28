@@ -24,9 +24,15 @@ PRODUCT_META = {
 
 def connect() -> sqlite3.Connection:
     DATA.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(
+        DB_PATH, check_same_thread=False, timeout=30.0, isolation_level=None
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    # WAL：读写并发不互斥，写与写仍串行；配合 BEGIN IMMEDIATE 互斥键防双成
+    conn.execute("PRAGMA journal_mode=WAL")
+    # 并发写排队等待，配合 write_locks 互斥键，避免 SQLITE_BUSY 穿透成双成
+    conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
 
@@ -233,6 +239,22 @@ CREATE TABLE IF NOT EXISTS write_locks(
   holder TEXT NOT NULL,
   reason TEXT NOT NULL,
   expires_at REAL NOT NULL
+);
+-- basispad-08 影子限额检查册：与正式 tickets 册分册，只记联查痕迹，不承载正式委托
+CREATE TABLE IF NOT EXISTS limit_checks(
+  id INTEGER PRIMARY KEY,
+  ticket_code TEXT NOT NULL,
+  sleeve_id INTEGER NOT NULL,
+  instrument_id INTEGER NOT NULL,
+  ref_price REAL NOT NULL,
+  qty REAL NOT NULL,
+  notional REAL NOT NULL,
+  max_order_notional REAL,
+  result TEXT NOT NULL,
+  reason_code TEXT NOT NULL DEFAULT '',
+  official_written INTEGER NOT NULL DEFAULT 0,
+  holder TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions(
   token TEXT PRIMARY KEY,

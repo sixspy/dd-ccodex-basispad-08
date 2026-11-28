@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# 测试期数据库与 SQLite WAL/SHM 临时文件
+data/test_app*.db
+data/test_app*.db-wal
+data/test_app*.db-shm
+data/e2e.db*
+
+# pytest
+.pytest_cache/

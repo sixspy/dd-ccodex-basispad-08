@@ -29,3 +29,10 @@ SETTLE_STATUSES = ("draft", "locked", "official", "void")
 RISK_ACTIONS = ("raise_limit", "cut_limit", "freeze_sleeve", "unfreeze_sleeve")
 WALLET_KINDS = ("hot", "cold", "exchange_sub")
 WALLET_TX_KINDS = ("deposit", "withdraw", "internal_transfer")
+
+# basispad-08 委托限额联查原因码（拒单原因码须进审计）
+REASON_NOTIONAL_EXCEEDED = "REJECT_NOTIONAL_EXCEEDED"
+REASON_LIMIT_NOT_CONFIGURED = "RISK_LIMIT_NOT_CONFIGURED"
+REASON_MUTEX_BUSY = "TICKET_LIMIT_MUTEX_BUSY"
+TICKET_LIMIT_MUTEX = "ticket_limit_mutex"
+LIMIT_CHECK_RESULTS = ("passed", "rejected", "no_limit", "lock_busy")

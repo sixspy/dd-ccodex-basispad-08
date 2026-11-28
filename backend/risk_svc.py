@@ -9,8 +9,8 @@ from pydantic import BaseModel
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
-from models import RISK_ACTIONS
-from policies import assert_writable_role
+from models import REASON_NOTIONAL_EXCEEDED, RISK_ACTIONS
+from policies import active_order_limits, assert_writable_role, notional
 
 router = APIRouter(prefix="/api/risk", tags=["risk"])
 
@@ -33,6 +33,104 @@ class RiskReqBody(BaseModel):
 def list_limits(user=Depends(current_user)):
     with connect() as conn:
         return [dict(r) for r in conn.execute("SELECT * FROM risk_limits ORDER BY id").fetchall()]
+
+
+def _ticket_ref_price(conn, ticket) -> float:
+    if ticket["price"] is not None:
+        return ticket["price"]
+    mark = conn.execute(
+        "SELECT mark FROM mark_prices WHERE instrument_id=?", (ticket["instrument_id"],)
+    ).fetchone()
+    return mark["mark"] if mark else 0.0
+
+
+def _scan_violations(conn):
+    """对正式册 open/partial 委托逐笔联查适用限额，返回违规清单（禁止假绿）。"""
+    violations = []
+    tickets = conn.execute(
+        "SELECT * FROM tickets WHERE status IN ('open','partial') ORDER BY id"
+    ).fetchall()
+    for t in tickets:
+        ref = _ticket_ref_price(conn, t)
+        order_notional = notional(ref, t["qty"])
+        limits = active_order_limits(conn, t["sleeve_id"], t["instrument_id"])
+        if not limits:
+            violations.append({
+                "ticket_id": t["id"],
+                "ticket_code": t["code"],
+                "sleeve_id": t["sleeve_id"],
+                "instrument_id": t["instrument_id"],
+                "notional": order_notional,
+                "max_order_notional": None,
+                "reason_code": "RISK_LIMIT_NOT_CONFIGURED",
+            })
+            continue
+        cap = limits[0]["max_order_notional"]  # 已按 max_order_notional ASC 排序取最严
+        if order_notional > cap:
+            violations.append({
+                "ticket_id": t["id"],
+                "ticket_code": t["code"],
+                "sleeve_id": t["sleeve_id"],
+                "instrument_id": t["instrument_id"],
+                "notional": order_notional,
+                "max_order_notional": cap,
+                "reason_code": REASON_NOTIONAL_EXCEEDED,
+            })
+    return violations
+
+
+@router.get("/compliance")
+def compliance(user=Depends(current_user)):
+    """风控合规灯：正式 open/partial 委托全部在限额内才显 ok，否则 violation（禁假绿）。"""
+    with connect() as conn:
+        violations = _scan_violations(conn)
+        status = "ok" if not violations else "violation"
+        return {
+            "status": status,
+            "checked_at": time.time(),
+            "violation_count": len(violations),
+            "violations": violations,
+        }
+
+
+@router.get("/reconciliation")
+def reconciliation(user=Depends(current_user)):
+    """影子限额检查册 limit_checks 与正式委托册 tickets 分册联查对账。"""
+    with connect() as conn:
+        official = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id,code,sleeve_id,instrument_id,status FROM tickets ORDER BY id"
+            ).fetchall()
+        ]
+        shadow = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM limit_checks ORDER BY id DESC LIMIT 200").fetchall()
+        ]
+        official_codes = {t["code"] for t in official}
+        mismatches = []
+        for s in shadow:
+            if s["result"] == "rejected" and s["ticket_code"] in official_codes:
+                # 影子判拒而正式册存在：账实不一致
+                mismatches.append({
+                    "ticket_code": s["ticket_code"],
+                    "kind": "rejected_but_official_exists",
+                    "shadow_result": s["result"],
+                })
+            if s["result"] == "passed" and s["official_written"] == 1 and s["ticket_code"] not in official_codes:
+                mismatches.append({
+                    "ticket_code": s["ticket_code"],
+                    "kind": "passed_but_official_missing",
+                    "shadow_result": s["result"],
+                })
+        return {
+            "official_book": "tickets",
+            "shadow_book": "limit_checks",
+            "official_tickets": official,
+            "shadow_checks": shadow,
+            "mismatch_count": len(mismatches),
+            "mismatches": mismatches,
+        }
 
 
 @router.post("/limits")

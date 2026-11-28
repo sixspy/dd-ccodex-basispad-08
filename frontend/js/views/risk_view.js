@@ -1,8 +1,25 @@
 window.RiskView = {
-  props: ["limits", "requests", "sleeves"],
+  props: ["limits", "requests", "sleeves", "compliance", "reconciliation"],
   emits: ["refresh"],
   data() {
     return { form: { code: "", sleeve_id: "", action: "freeze_sleeve" }, err: "" };
+  },
+  computed: {
+    // 合规灯由后端联检状态驱动：ok 才显绿，violation 显红（禁止假绿/写死角标）
+    lampClass() {
+      const st = (this.compliance && this.compliance.status) || "ok";
+      return st === "ok" ? "ok" : "warn";
+    },
+    lampText() {
+      const st = (this.compliance && this.compliance.status) || "ok";
+      return st === "ok" ? "合规 ok" : "违规 violation";
+    },
+    violations() {
+      return (this.compliance && this.compliance.violations) || [];
+    },
+    mismatches() {
+      return (this.reconciliation && this.reconciliation.mismatches) || [];
+    }
   },
   methods: {
     async submit() {
@@ -25,13 +42,50 @@ window.RiskView = {
   template: `
   <div>
     <div class="panel">
+      <h3>限额合规联检（正式委托册 × 限额）</h3>
+      <div class="row">
+        <span class="tag" :class="lampClass">{{ lampText }}</span>
+        <span class="meta">违规正式委托数：{{ violations.length }}　|　分册错配数：{{ mismatches.length }}</span>
+      </div>
+      <table v-if="violations.length" style="margin-top:12px">
+        <thead><tr><th>委托</th><th>簿</th><th>标的</th><th>名义</th><th>限额阈值</th><th>原因码</th></tr></thead>
+        <tbody>
+          <tr v-for="v in violations" :key="v.ticket_code">
+            <td>{{ v.ticket_code }}</td><td>{{ v.sleeve_id }}</td><td>{{ v.instrument_id }}</td>
+            <td>{{ v.notional }}</td><td>{{ v.max_order_notional === null ? '未配置' : v.max_order_notional }}</td>
+            <td><span class="tag warn">{{ v.reason_code }}</span></td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="meta" v-else>全部正式 open/partial 委托名义均在 max_order_notional 内，合规灯显 ok 绿。</p>
+    </div>
+    <div class="panel">
       <h3>限额</h3>
       <table>
         <thead><tr><th>ID</th><th>簿</th><th>标的</th><th>仓位上限</th><th>单笔名义</th><th>状态</th></tr></thead>
         <tbody>
           <tr v-for="r in limits" :key="r.id">
             <td>{{ r.id }}</td><td>{{ r.sleeve_id }}</td><td>{{ r.instrument_id }}</td>
-            <td>{{ r.max_position }}</td><td>{{ r.max_order_notional }}</td><td>{{ r.status }}</td>
+            <td>{{ r.max_position }}</td><td>{{ r.max_order_notional }}</td>
+            <td><span class="tag" :class="r.status==='active'?'ok':''">{{ r.status }}</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="panel">
+      <h3>影子/正式分册对账（limit_checks × tickets）</h3>
+      <p class="meta">
+        正式册：{{ reconciliation.official_book }}　影子册：{{ reconciliation.shadow_book }}
+        ｜错配 {{ reconciliation.mismatch_count }} 笔
+      </p>
+      <table v-if="(reconciliation.shadow_checks || []).length" style="margin-top:10px">
+        <thead><tr><th>影子痕迹</th><th>簿</th><th>标的</th><th>名义</th><th>结果</th><th>原因码</th><th>正式落册</th></tr></thead>
+        <tbody>
+          <tr v-for="s in reconciliation.shadow_checks.slice(0, 20)" :key="s.id">
+            <td>{{ s.ticket_code }}</td><td>{{ s.sleeve_id }}</td><td>{{ s.instrument_id }}</td>
+            <td>{{ s.notional }}</td>
+            <td><span class="tag" :class="s.result==='passed'?'ok':'warn'">{{ s.result }}</span></td>
+            <td>{{ s.reason_code || '-' }}</td><td>{{ s.official_written ? '是' : '否' }}</td>
           </tr>
         </tbody>
       </table>

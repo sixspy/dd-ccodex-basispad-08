@@ -53,14 +53,16 @@ window.TicketsView = {
       <div class="err" v-if="err">{{ err }}</div>
     </div>
     <div class="panel">
-      <h3>委托列表</h3>
+      <h3>委托列表（正式委托册 tickets，超限单零增不入此表）</h3>
       <table>
-        <thead><tr><th>编码</th><th>簿</th><th>标的</th><th>方向</th><th>价格</th><th>数量</th><th>已成</th><th>状态</th><th>操作</th></tr></thead>
+        <thead><tr><th>编码</th><th>簿</th><th>标的</th><th>方向</th><th>价格</th><th>数量</th><th>名义</th><th>已成</th><th>状态</th><th>操作</th></tr></thead>
         <tbody>
           <tr v-for="r in rows" :key="r.id">
             <td>{{ r.code }}</td><td>{{ r.sleeve_id }}</td><td>{{ r.instrument_id }}</td>
-            <td>{{ r.side }}</td><td>{{ r.price }}</td><td>{{ r.qty }}</td><td>{{ r.filled_qty }}</td>
-            <td>{{ r.status }}</td>
+            <td>{{ r.side }}</td><td>{{ r.price }}</td><td>{{ r.qty }}</td>
+            <td>{{ r.price === null ? '-' : (r.price * r.qty).toFixed(2) }}</td>
+            <td>{{ r.filled_qty }}</td>
+            <td><span class="tag" :class="r.status==='open'||r.status==='partial'?'ok':''">{{ r.status }}</span></td>
             <td>
               <button class="btn secondary" v-if="r.status==='open'||r.status==='partial'" @click="match(r.id)">撮合</button>
               <button class="btn danger" v-if="r.status==='open'||r.status==='partial'" @click="cancel(r.id)">撤单</button>
@@ -68,6 +70,7 @@ window.TicketsView = {
           </tr>
         </tbody>
       </table>
+      <p class="meta">名义超 max_order_notional 的委托在创建时整笔拒写（REJECT_NOTIONAL_EXCEEDED），正式册零增；联查痕迹见风控限额页影子/正式分册对账。</p>
     </div>
   </div>`
 };
